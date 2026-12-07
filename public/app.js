@@ -1,7 +1,8 @@
 import { T, encode, decode, json, unjson, encPos, decPos } from '/shared/protocol.mjs';
-import { genKeys, derive, seal, open } from '/shared/crypto.mjs';
+import { genKeys, derive, seal, open, ReplayWindow } from '/shared/crypto.mjs';
 import { ReliableChannel, AdaptiveTimeout } from '/shared/reliability.mjs';
 import { validateMove, meetingPoint, dist } from '/shared/geo.mjs';
+import { Lobby } from '/shared/lobby.mjs';
 
 // ?loss=0.1 drops 10% of outgoing packets, ?lag=100 adds 100 ms, ?csp=0 disables prediction
 const q = new URLSearchParams(location.search);
@@ -12,11 +13,13 @@ const toast = (t) => { const e = $('#toast'); e.textContent = t; e.className = '
 const COLORS = ['#e6397a', '#12a594', '#5b5bd6', '#f08c00', '#2f80ed', '#8e44ad'];
 const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? c : '#888888');
 const store = { get() { try { return JSON.parse(localStorage.getItem('nomi.profile')); } catch { return null; } }, set(v) { try { localStorage.setItem('nomi.profile', JSON.stringify(v)); } catch {} } };
+const cfg = await fetch('/config', { cache: 'no-store' }).then((r) => r.json()).catch(() => ({ tag: '', build: '', sessions: false }));
 const mine = Object.assign({ name: '', bio: '', color: COLORS[0] }, store.get());
 
 // ---------- state
 const me = { id: 0, lat: null, lon: null, marker: null }, friends = new Map(), dialogs = new Map();
 let roster = {}, openPeer = null;
+const lobby = new Lobby({ tag: cfg.tag, build: cfg.build }); let lobbyTimer;
 const prof = (id) => roster[id] || { name: 'Друг', color: '#888888', bio: '' };
 const dlg = (id) => { if (!dialogs.has(id)) dialogs.set(id, { msgs: [], unread: 0 }); return dialogs.get(id); };
 const fmtDist = (m) => (m < 1000 ? Math.round(m) + ' м' : (m / 1000).toFixed(1) + ' км');
@@ -39,14 +42,16 @@ function setMe(lat, lon) {
 
 // ---------- secure transport (ПР6), reliability (ПР3), telemetry (ПР2)
 const kp = await genKeys();
-let key = null, ctr = 0, seq = 0, ready; const gate = new Promise((r) => (ready = r));
+let key = null, ctr = 0, seq = 0, ready; const recv = new ReplayWindow(); const gate = new Promise((r) => (ready = r));
 const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
 ws.binaryType = 'arraybuffer';
+ws.onclose = () => { key = null; if (cfg.sessions !== false) { lobby.fail('connection_lost'); ov('#lobby', true); renderLobby(); } };
 ws.onopen = () => ws.send(encode(T.KEY_EXCHANGE, 0, kp.pub));
 ws.onmessage = async (e) => {
   const buf = new Uint8Array(e.data), d = decode(buf); if (!d) return;
   if (d.type === T.KEY_EXCHANGE) { key = await derive(kp.k.privateKey, d.payload); ready(); return; }
-  await gate; const m = await open(key, buf); if (m) onPacket(m);
+  await gate; const m = await open(key, buf, 2);
+  if (m && recv.accept(m.counter)) onPacket(m);
 };
 async function tx(inner) {
   if (!key || Math.random() < LOSS) return;
@@ -89,6 +94,7 @@ function onPacket(m) {
       const first = !me.id; me.id = o.you; roster = o.roster;
       for (const [id, f] of friends) { if (!(id in roster)) { f.marker.remove(); friends.delete(id); } else f.marker.setIcon(icon(prof(id))); }
       if (first && (mine.name || mine.bio || mine.color !== COLORS[0])) send(T.PROFILE, json(mine), 1);
+      if (first && cfg.sessions !== false) openLobby();
       renderAll(); break;
     }
     case T.POSITION: {
@@ -116,6 +122,15 @@ function onPacket(m) {
       const w = wait.get(a); if (w) { wait.delete(a); setMe(w.lat, w.lon); toast(`ввод → реакция: ${Math.round(performance.now() - w.t)} мс`); }
       break;
     }
+    case T.SESSION: {
+      const o = unjson(m.payload); if (!o) return;
+      if (o.op === 'destroyed') { if (lobby.destroyed(o.sid)) { resetWorld(); openLobby(); } return; }
+      if (!lobby.finish(o.rid, o)) return;
+      clearTimeout(lobbyTimer);
+      if (o.op === 'joined') { closeLobby(); toast(`Вы в сессии «${o.session.name}»`); }
+      if (o.op === 'left') { resetWorld(); openLobby(); }
+      renderLobby(); renderDiag(); break;
+    }
     case T.CHAT: {
       const o = unjson(m.payload); if (!o || typeof o.text !== 'string' && typeof o.video !== 'string') return;
       const d = dlg(o.from); d.msgs.push({ mid: o.mid, from: o.from, text: o.text, video: o.video, t: Date.now(), rx: {} });
@@ -129,6 +144,42 @@ function onPacket(m) {
     }
   }
 }
+
+// ---------- sessions (ПР7): Idle -> Searching -> ResultsReady -> Joining -> InGame
+const ERR = { not_found: 'Сессия исчезла, обновите список', full: 'Сессия заполнена', already: 'Вы уже в сессии', bad_request: 'Введите название сессии',
+  not_owner: 'Завершить сессию может только её владелец', timeout: 'Сервер не ответил. Попробуйте ещё раз', destroyed: 'Сессия завершена сервером', connection_lost: 'Соединение потеряно. Обновите страницу' };
+function sessionReq(kind, body = {}) {
+  const rid = lobby.begin(kind); if (!rid) return;
+  if (!key) { lobby.finish(rid, { op: 'error', code: 'connection_lost' }); return renderLobby(); }
+  clearTimeout(lobbyTimer); lobbyTimer = setTimeout(() => { if (lobby.timeout(rid)) renderLobby(); }, 8000);
+  send(T.SESSION, json({ op: kind, rid, tag: cfg.tag, build: cfg.build, ...body }), 1); renderLobby();
+}
+function renderLobby() {
+  const st = $('#lstatus'); if (!st) return;
+  const busy = lobby.busy();
+  st.textContent = { Idle: 'Выберите сессию или создайте свою', Searching: 'Поиск сессий…', Joining: 'Подключение…', InGame: 'Вы в сессии',
+    ResultsReady: lobby.results.length ? `Найдено сессий: ${lobby.results.length}` : 'Сессий не найдено. Создайте свою', Error: ERR[lobby.error] || 'Ошибка' }[lobby.state];
+  st.className = lobby.state === 'Error' ? 'err' : '';
+  $('#lrefresh').disabled = busy || !key; $('#lcreate').disabled = busy || !key;
+  $('#llist').replaceChildren(...lobby.results.map((s) => {
+    const b = el('button', 'row'), t = el('div', 't'); t.append(el('b', '', s.name), el('small', '', `${s.mode} · ${s.count}/${s.max}`));
+    b.append(t); b.disabled = busy || s.count >= s.max; b.onclick = () => sessionReq('join', { sid: s.id }); return b;
+  }));
+  $('#sesrow').textContent = lobby.session ? lobby.session.name : 'не выбрана';
+  $('#leave').hidden = !lobby.session;
+  $('#destroy').hidden = !lobby.session || lobby.session.owner !== me.id;
+}
+const openLobby = () => { ov('#lobby', true); sessionReq('find'); };
+const closeLobby = () => ov('#lobby', false);
+function resetWorld() {
+  meetingData = null; cancelMeetingRequests();
+  for (const f of friends.values()) f.marker.remove();
+  friends.clear(); dialogs.clear(); roster = {}; closeOv(); spotMarker?.remove(); spotMarker = null; clearRoute(); $('#spotcard').hidden = true; renderAll();
+}
+$('#lrefresh').onclick = () => sessionReq('find');
+$('#lcreate').onclick = () => sessionReq('create', { name: $('#lname').value });
+$('#leave').onclick = () => sessionReq('leave');
+$('#destroy').onclick = () => lobby.session && sessionReq('destroy', { sid: lobby.session.id });
 
 // ---------- navigation
 function go(v) {
@@ -235,65 +286,237 @@ $('#cam').onclick = async () => {
 };
 
 // ---------- meeting spot and routes
-let spotMarker, routeLine, routeToken = 0;
+let spotMarker, routeLine, routeToken = 0, routeAbort, routeTarget = null, selectedRouteMode = 'foot';
+let meetingData = null, meetingRouteToken = 0, meetingRouteControllers = [], routeStatus = 'idle';
+const mapSection = $('#v-map'), routeStack = document.createElement('div');
+routeStack.id = 'route-stack'; routeStack.hidden = true; mapSection.append(routeStack);
+function moveRoutePanelsToMap(bar, card) {
+  const focused = document.activeElement;
+  routeStack.hidden = true; mapSection.insertBefore(card, routeStack); mapSection.insertBefore(bar, card);
+  for (const panel of [bar, card]) { panel.style.position = ''; panel.style.inset = ''; panel.style.width = ''; panel.style.maxHeight = ''; panel.style.overflow = ''; panel.style.flex = ''; }
+  if ((bar.contains(focused) || card.contains(focused)) && focused.isConnected) focused.focus({ preventScroll: true });
+}
+function revealFocusInRouteStack(focused) {
+  if (!focused || !focused.isConnected) return;
+  focused.focus({ preventScroll: true });
+  const stackRect = routeStack.getBoundingClientRect(), focusRect = focused.getBoundingClientRect();
+  if (focusRect.top < stackRect.top) routeStack.scrollTop -= stackRect.top - focusRect.top;
+  else if (focusRect.bottom > stackRect.bottom) routeStack.scrollTop += focusRect.bottom - stackRect.bottom;
+}
+function moveRoutePanelsToStack(bar, card) {
+  const focused = document.activeElement;
+  routeStack.append(bar, card); routeStack.hidden = false;
+  for (const panel of [bar, card]) {
+    panel.style.position = 'relative'; panel.style.inset = 'auto'; panel.style.width = 'auto';
+    panel.style.maxHeight = 'none'; panel.style.overflow = 'visible'; panel.style.flex = 'none';
+  }
+  if (bar.contains(focused) || card.contains(focused)) revealFocusInRouteStack(focused);
+}
 const FOOT = 'https://routing.openstreetmap.de/routed-foot/route/v1/foot/'; // real pedestrian profile
+const CAR = 'https://routing.openstreetmap.de/routed-car/route/v1/driving/';
+const ROUTE_LABELS = { foot: 'пешком', transit: 'на общественном транспорте', car: 'на авто' };
 const spotIcon = L.divIcon({ className: '', iconSize: [44, 56], iconAnchor: [22, 46], html: '<div class="spot"><i></i></div><div class="spot-l">Встреча</div>' });
-const clearRoute = () => { routeToken++; routeLine?.remove(); routeLine = null; };
-const fit = (ll, card) => { map.invalidateSize(); map.fitBounds(L.latLngBounds(ll), { paddingTopLeft: [30, 60], paddingBottomRight: [70, card ? 190 : 90], maxZoom: 17 }); };
-async function route(a, b, fitView = true) {          // a -> b, each {lat, lon}
-  clearRoute(); const tok = routeToken; let line, note, bounds;
-  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 7000);
-  try {
-    const response = await fetch(`${FOOT}${a.lon},${a.lat};${b.lon},${b.lat}?overview=full&geometries=geojson`, { signal: ctl.signal });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const rr = await response.json();
-    if (rr.code !== 'Ok' || !rr.routes?.length) throw new Error(rr.code);
-    const r0 = rr.routes[0];
-    const coordinates = r0.geometry?.coordinates;
-    if (r0.geometry?.type !== 'LineString' || !Array.isArray(coordinates) || coordinates.length < 2 ||
-        !coordinates.every((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) &&
-          Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90)) {
-      throw new Error('Invalid GeoJSON route geometry');
+const cancelMeetingRequests = () => { meetingRouteToken++; meetingRouteControllers.forEach((controller) => controller.abort()); meetingRouteControllers = []; };
+function positionRoutebar() {
+  const card = $('#spotcard'), bar = $('#routebar');
+  if (card.hidden || bar.hidden) {
+    if (bar.parentElement === routeStack) {
+      moveRoutePanelsToMap(bar, card);
     }
+    bar.style.top = ''; bar.style.bottom = ''; bar.style.maxHeight = ''; card.style.top = ''; card.style.maxHeight = '';
+    return;
+  }
+  const containerHeight = $('#v-map').clientHeight, cardHeight = Math.min(card.scrollHeight, containerHeight * .38);
+  const naturalBarHeight = bar.scrollHeight;
+  const top = 52, bottomBase = 64 + 84 + 12;
+  const fitsAboveCard = top + naturalBarHeight + 8 + cardHeight + bottomBase <= containerHeight;
+  if (fitsAboveCard) {
+    if (bar.parentElement === routeStack) {
+      moveRoutePanelsToMap(bar, card);
+    }
+    bar.style.top = 'auto'; bar.style.maxHeight = ''; bar.style.overflowY = '';
+    card.style.top = ''; card.style.bottom = '';
+    bar.style.bottom = `calc(var(--bar) + env(safe-area-inset-bottom) + ${Math.ceil(cardHeight + 92)}px)`;
+    card.style.maxHeight = '';
+  } else {
+    if (bar.parentElement !== routeStack) moveRoutePanelsToStack(bar, card);
+    bar.style.overflowY = '';
+    routeStack.scrollTop = Math.min(routeStack.scrollTop, routeStack.scrollHeight);
+  }
+}
+const overlayObserver = new ResizeObserver(positionRoutebar);
+overlayObserver.observe($('#spotcard')); overlayObserver.observe($('#routebar')); overlayObserver.observe(mapSection);
+const clearRoute = (forgetTarget = true) => {
+  routeToken++; routeAbort?.abort(); routeAbort = null;
+  routeLine?.remove(); routeLine = null;
+  if (forgetTarget) routeTarget = null;
+  routeStatus = 'idle';
+  $('#routebar').hidden = !routeTarget;
+  $('#route-summary').textContent = ''; $('#route-credit').textContent = '';
+  positionRoutebar();
+};
+const fit = (ll, card) => { map.invalidateSize(); map.fitBounds(L.latLngBounds(ll), { paddingTopLeft: [30, 60], paddingBottomRight: [70, card ? 190 : 90], maxZoom: 17 }); };
+function validGeometry(geometry) {
+  const lines = geometry?.type === 'LineString' ? [geometry.coordinates]
+    : geometry?.type === 'MultiLineString' ? geometry.coordinates : null;
+  return Array.isArray(lines) && lines.length > 0 && lines.every((line) => Array.isArray(line) && line.length >= 2 &&
+    line.every((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90));
+}
+function geoDistance(a, b) {
+  const rad = (n) => n * Math.PI / 180, dLat = rad(b[1] - a[1]), dLon = rad(b[0] - a[0]);
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a[1])) * Math.cos(rad(b[1])) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+}
+function updateModeButtons() {
+  document.querySelectorAll('#route-modes [data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === selectedRouteMode)));
+  document.querySelectorAll('#meeting-modes [data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === selectedRouteMode)));
+}
+function selectRouteMode(mode) {
+  const changed = selectedRouteMode !== mode;
+  selectedRouteMode = mode; updateModeButtons();
+  if (routeTarget && (changed || routeStatus === 'error')) {
+    const ownRoute = route(routeTarget.a, routeTarget.b, routeTarget.fitView);
+    if (meetingData) renderMeetingRoutes(meetingData.card, meetingData.pts, meetingData.point, mode, ownRoute);
+  } else if (meetingData && me.lat !== null && !routeTarget) {
+    const ownRoute = route(me, meetingData.point, false, mode);
+    if (changed) renderMeetingRoutes(meetingData.card, meetingData.pts, meetingData.point, mode, ownRoute);
+    else updateMeetingSelfRoute(meetingData.card, ownRoute);
+  } else if (meetingData && changed) renderMeetingRoutes(meetingData.card, meetingData.pts, meetingData.point, mode);
+}
+document.querySelectorAll('#route-modes [data-mode]').forEach((b) => b.addEventListener('click', () => selectRouteMode(b.dataset.mode)));
+$('#route-clear').addEventListener('click', () => clearRoute());
+async function requestRoute(a, b, mode, signal) {
+  if (mode === 'transit') {
+    const url = new URL('/routing/transit', location.origin);
+    url.search = new URLSearchParams({ fromLat: a.lat, fromLon: a.lon, toLat: b.lat, toLon: b.lon });
+    const response = await fetch(url, { signal });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error === 'no_route' ? 'Маршрут общественного транспорта не найден'
+      : result.error === 'rate_limited' ? 'Слишком много запросов маршрута. Попробуйте через минуту'
+      : 'Маршруты метро и наземного транспорта временно недоступны');
+    if (!validGeometry(result.geometry)) throw new Error('Сервис вернул некорректный маршрут');
+    return result;
+  }
+  const base = mode === 'car' ? CAR : FOOT;
+  const response = await fetch(`${base}${a.lon},${a.lat};${b.lon},${b.lat}?overview=full&geometries=geojson`, { signal });
+  if (!response.ok) throw new Error('Сервис маршрутов временно недоступен');
+  const data = await response.json(), route = data.routes?.[0];
+  if (data.code !== 'Ok' || !route || !validGeometry(route.geometry)) throw new Error('Маршрут не найден');
+  return { geometry: route.geometry, distance: route.distance, duration: route.duration, legs: [] };
+}
+async function route(a, b, fitView = true, mode = selectedRouteMode) { // a -> b, each {lat, lon}
+  clearRoute(); routeTarget = { a: { lat: a.lat, lon: a.lon }, b: { lat: b.lat, lon: b.lon }, fitView };
+  if (fitView) { meetingData = null; cancelMeetingRequests(); $('#spotcard').hidden = true; spotMarker?.remove(); spotMarker = null; }
+  $('#routebar').hidden = false; $('#route-summary').textContent = 'Ищем маршрут…';
+  routeStatus = 'pending';
+  $('#route-credit').textContent = mode === 'transit' ? 'Маршрут: 2ГИС · карта: OpenStreetMap' : 'Уличная сеть: OpenStreetMap';
+  positionRoutebar();
+  const tok = routeToken, ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 15000);
+  routeAbort = ctl;
+  let line, bounds, result;
+  try {
+    result = await requestRoute(a, b, mode, ctl.signal);
+    if (tok !== routeToken) return null;
     const stroke = { lineCap: 'round', lineJoin: 'round', bubblingMouseEvents: false };
     line = L.featureGroup([
-      L.geoJSON(r0.geometry, { style: { ...stroke, color: '#fff', weight: 11, opacity: 0.96 } }),
-      L.geoJSON(r0.geometry, { style: { ...stroke, color: '#e6397a', weight: 6, opacity: 1 } })
+      L.geoJSON(result.geometry, { style: { ...stroke, color: '#fff', weight: 11, opacity: 0.96 } }),
+      L.geoJSON(result.geometry, { style: { ...stroke, color: '#e6397a', weight: 6, opacity: 1 } })
     ]);
     bounds = line.getBounds();
     if (!bounds.isValid()) throw new Error('Route geometry has invalid bounds');
-    note = `Маршрут: ${fmtDist(r0.distance)}, ~${Math.max(1, Math.round(r0.duration / 60))} мин пешком`;
+    const elapsed = Math.max(1, Math.round(result.duration / 60));
+    const lines = result.geometry.type === 'LineString' ? [result.geometry.coordinates] : result.geometry.coordinates;
+    const km = result.distance || lines.reduce((total, coordinates) => total + coordinates.slice(1).reduce((sum, p, i) => sum + geoDistance(coordinates[i], p), 0), 0);
+    const legs = result.legs?.filter((leg) => leg.mode && leg.mode !== 'WALK').map((leg) => {
+      const endpoints = [leg.from && `посадка: ${leg.from}`, leg.to && `выход: ${leg.to}`].filter(Boolean).join(', ');
+      return [leg.mode, leg.route, endpoints].filter(Boolean).join(' ');
+    }).filter(Boolean);
+    const transfers = mode === 'transit' && Number.isFinite(result.transfers) ? ` · пересадок: ${result.transfers}` : '';
+    $('#route-summary').textContent = `${ROUTE_LABELS[mode]} · ${fmtDist(km)} · около ${elapsed} мин${transfers}${legs?.length ? ' · ' + legs.join(' → ') : ''}`;
   } catch (error) {
-    console.warn('[route] Routing API failed; showing straight-line fallback.', {
-      reason: error?.message || String(error), name: error?.name
-    });
-    line = L.polyline([[a.lat, a.lon], [b.lat, b.lon]], { color: '#e6397a', weight: 4, dashArray: '8 10', bubblingMouseEvents: false });
-    bounds = line.getBounds();
-    note = 'Маршрут по дорогам недоступен, показана прямая';
+    if (tok !== routeToken) return null;
+    routeStatus = 'error';
+    $('#route-summary').textContent = error.name === 'AbortError' ? 'Сервис маршрутов не ответил вовремя' : error.message || 'Не удалось построить маршрут';
+    return null;
   } finally {
-    clearTimeout(tm);
+    clearTimeout(tm); if (routeAbort === ctl) routeAbort = null;
   }
-  if (tok !== routeToken) return;                       // route was cancelled while loading
-  routeLine = line.addTo(map); toast(note);
+  if (tok !== routeToken) return null;
+  routeLine = line.addTo(map);
+  routeStatus = 'success';
   if (fitView) {
     map.invalidateSize();
     map.fitBounds(bounds, { paddingTopLeft: [30, 60], paddingBottomRight: [70, 90], maxZoom: 17 });
   }
+  return result;
+}
+async function renderMeetingRoutes(card, pts, target, mode, ownRoute = null) {
+  if (ownRoute && meetingData?.card === card) meetingData.selfRoutePromise = ownRoute;
+  meetingRouteControllers.forEach((controller) => controller.abort()); meetingRouteControllers = [];
+  const token = ++meetingRouteToken, list = card.querySelector('#meeting-route-list');
+  if (!list) return;
+  list.replaceChildren(el('div', 'row', 'Считаем маршруты…'));
+  const results = await Promise.all(pts.map(async (point) => {
+    if (point.isSelf) return ownRoute ? ownRoute.catch(() => null) : null;
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 15000);
+    meetingRouteControllers.push(controller);
+    try { return await requestRoute(point, target, mode, controller.signal); }
+    catch { return null; }
+    finally { clearTimeout(timeout); }
+  }));
+  if (token !== meetingRouteToken || meetingData?.card !== card || card.hidden) return;
+  let ownResult = null, ownPromise;
+  do {
+    ownPromise = meetingData.selfRoutePromise;
+    if (ownPromise) ownResult = await ownPromise.catch(() => null);
+    if (token !== meetingRouteToken || meetingData?.card !== card || card.hidden) return;
+  } while (ownPromise !== meetingData.selfRoutePromise);
+  pts.forEach((point, index) => { if (point.isSelf) results[index] = ownResult; });
+  meetingRouteControllers = [];
+  list.replaceChildren(...pts.map((point, index) => {
+    const row = el('div', 'row'), result = results[index];
+    if (point.isSelf) row.dataset.selfRoute = 'true';
+    row.append(el('span', '', point.name), el('span', 'r', result
+      ? `${fmtDist(result.distance)} · около ${Math.max(1, Math.round(result.duration / 60))} мин`
+      : 'Маршрут недоступен'));
+    return row;
+  }));
+}
+async function updateMeetingSelfRoute(card, routePromise) {
+  const meeting = meetingData;
+  if (!meeting || meeting.card !== card || card.hidden || !routePromise) return;
+  meeting.selfRoutePromise = routePromise;
+  const result = await routePromise?.catch(() => null);
+  if (meetingData !== meeting || meeting.selfRoutePromise !== routePromise || card.hidden) return;
+  const value = card.querySelector('[data-self-route] .r');
+  if (value) value.textContent = result
+    ? `${fmtDist(result.distance)} · около ${Math.max(1, Math.round(result.duration / 60))} мин`
+    : 'Маршрут недоступен';
 }
 async function meet(ids) {
   const sel = ids ? ids.map((id) => [id, friends.get(id)]) : [...friends], card = $('#spotcard');
-  const pts = [...(me.lat !== null ? [{ name: 'Я', lat: me.lat, lon: me.lon }] : []), ...sel.filter(([, f]) => f).map(([id, f]) => ({ name: prof(id).name, lat: f.lat, lon: f.lon }))];
+  const pts = [...(me.lat !== null ? [{ name: 'Я', lat: me.lat, lon: me.lon, isSelf: true }] : []), ...sel.filter(([, f]) => f).map(([id, f]) => ({ name: prof(id).name, lat: f.lat, lon: f.lon, isSelf: false }))];
   if (pts.length < 2) return toast('Нужны геопозиции минимум двух участников');
+  cancelMeetingRequests();
   const r = meetingPoint(pts), c = { lat: r.point.lat, lon: r.point.lon };
-  clearRoute(); spotMarker?.remove();
+  clearRoute(); spotMarker?.remove(); meetingData = { pts, point: c, card };
   spotMarker = L.marker([c.lat, c.lon], { icon: spotIcon, zIndexOffset: 1000, title: 'Место встречи' }).addTo(map);
   const x = el('button', 'x', '×'); x.setAttribute('aria-label', 'Закрыть');
-  x.onclick = () => { card.hidden = true; spotMarker?.remove(); spotMarker = null; clearRoute(); };
-  card.replaceChildren(x, el('h2', '', 'Место встречи'), ...pts.map((p, i) => { const d = el('div', 'row'); d.append(el('span', '', p.name), el('span', 'r', `${fmtDist(r.dists[i])} · ${eta(r.dists[i])}`)); return d; }),
-    el('small', '', `Суммарно ${fmtDist(r.total)}, самый дальний ${fmtDist(r.max)}`));
+  x.onclick = () => { card.hidden = true; meetingData = null; cancelMeetingRequests(); spotMarker?.remove(); spotMarker = null; clearRoute(); };
+  const modes = el('div'); modes.id = 'meeting-modes'; modes.setAttribute('role', 'group'); modes.setAttribute('aria-label', 'Способ передвижения до места встречи');
+  for (const [mode, label] of [['foot', 'Пешком'], ['transit', 'Транспорт'], ['car', 'Авто']]) {
+    const button = el('button', '', label); button.type = 'button'; button.dataset.mode = mode;
+    button.setAttribute('aria-pressed', String(mode === selectedRouteMode)); button.onclick = () => selectRouteMode(mode); modes.append(button);
+  }
+  const list = el('div'); list.id = 'meeting-route-list';
+  list.setAttribute('role', 'status'); list.setAttribute('aria-live', 'polite');
+  card.replaceChildren(x, el('h2', '', 'Место встречи'), modes, list,
+    el('small', '', `Точка встречи рассчитана по расположению участников · ${fmtDist(r.total)} суммарно по прямой`));
   card.hidden = false;
+  updateModeButtons();
   fit([...pts.map((p) => [p.lat, p.lon]), [c.lat, c.lon]], true);
-  if (me.lat !== null) route(me, c, false);
+  const ownRoute = me.lat !== null ? route(me, c, false, selectedRouteMode) : null;
+  renderMeetingRoutes(card, pts, c, selectedRouteMode, ownRoute);
 }
 $('#meet').onclick = () => meet(null);
 
@@ -318,7 +541,7 @@ function renderDiag() {
     ['Ждут ACK', String(chan.pending.size)], ['Эмуляция', `loss ${LOSS * 100}%, lag ${LAG} мс, CSP ${CSP ? 'вкл' : 'выкл'}`]];
   $('#diag').replaceChildren(...rows.map(([a, b]) => { const d = el('div'); d.append(el('span', '', a), el('span', '', b)); return d; }));
   const pill = $('#pill'); pill.className = !key ? '' : to.init && to.rtoMs() > 1000 ? 'bad' : 'ok';
-  pill.querySelector('span').textContent = !key ? 'Подключение…' : to.init ? `${to.srtt.toFixed(0)} мс` : 'Онлайн';
+  pill.querySelector('span').textContent = (lobby.session ? lobby.session.name + ' · ' : '') + (!key ? 'Подключение…' : to.init ? `${to.srtt.toFixed(0)} мс` : 'Онлайн');
 }
 $('#pill').onclick = () => go('me');
 $('#tp').onclick = () => (me.lat === null ? toast('Сначала отметьте позицию на карте') : moveTo(me.lat + 5, me.lon));
@@ -332,5 +555,5 @@ $('#gps').onclick = () => {
   $('#gps').classList.add('on');
 };
 map.on('click', (e) => moveTo(e.latlng.lat, e.latlng.lng));
-function renderAll() { renderFriends(); renderChats(); renderDialog(); renderMe(); renderDiag(); }
+function renderAll() { renderFriends(); renderChats(); renderDialog(); renderMe(); renderDiag(); renderLobby(); }
 renderAll();

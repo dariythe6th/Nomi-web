@@ -1,0 +1,5 @@
+# TLS certificate (Let's Encrypt) and WebSocket proxying are automatic.
+{$NOMI_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy nomi:3000
+}

@@ -15,6 +15,15 @@
       <button id="gps" aria-label="Моя геопозиция"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
       <button id="meet" aria-label="Найти место встречи"><svg viewBox="0 0 24 24"><path d="M12 22s7-6.2 7-12a7 7 0 1 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/></svg></button>
     </div>
+    <div id="routebar" hidden>
+      <div id="route-modes" role="group" aria-label="Способ передвижения">
+        <button type="button" data-mode="foot" aria-pressed="true">Пешком</button>
+        <button type="button" data-mode="transit" aria-pressed="false">Транспорт</button>
+        <button type="button" data-mode="car" aria-pressed="false">Авто</button>
+      </div>
+      <div id="route-info"><div id="route-summary" role="status" aria-live="polite"></div><button id="route-clear" type="button">Скрыть</button></div>
+      <small id="route-credit"></small>
+    </div>
     <div id="spotcard" hidden></div>
   </section>
   <section id="v-friends" class="view"><header><h1>Друзья</h1><input id="fsearch" type="search" placeholder="Поиск по имени"></header><div id="flist" class="list"></div></section>
@@ -26,6 +35,8 @@
       <label>Имя<input id="pname" maxlength="20" autocomplete="off"></label>
       <label>Статус<input id="pbio" maxlength="60" placeholder="Чем занимаетесь?" autocomplete="off"></label>
       <div class="lbl">Цвет</div><div id="sw"></div>
+      <div class="lbl">Сессия</div><div id="sesrow"></div>
+      <div class="actions"><button id="leave" class="ghost">Покинуть сессию</button><button id="destroy" class="ghost" hidden>Завершить сессию</button></div>
       <div class="lbl">Соединение</div><div id="diag"></div>
       <button id="tp" class="ghost">Проверка: «телепорт» (сервер должен отклонить)</button>
     </div>
@@ -42,6 +53,14 @@
   <div class="bar"><button class="back" aria-label="Назад">←</button><button id="dhead"></button></div>
   <div id="dmsgs"></div>
   <form id="f"><button type="button" id="cam" aria-label="Записать кружок"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg></button><input id="txt" placeholder="Сообщение" autocomplete="off" maxlength="500"><button aria-label="Отправить">↑</button></form>
+</div>
+<div id="lobby" class="ov" aria-hidden="true">
+  <header><h1>Сессии</h1><div id="lstatus" role="status"></div></header>
+  <div id="llist" class="list"></div>
+  <div class="body" style="flex:none">
+    <label>Новая сессия<input id="lname" maxlength="30" placeholder="Например, «Вечер в центре»" autocomplete="off"></label>
+    <div class="actions"><button id="lrefresh" class="alt">Обновить</button><button id="lcreate">Создать</button></div>
+  </div>
 </div>
 <video id="prev" muted playsinline hidden></video>
 <div id="toast" role="status"></div>

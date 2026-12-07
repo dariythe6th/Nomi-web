@@ -4,7 +4,7 @@ export const VERSION = 1;
 export const HEADER = 8;
 export const T = {
   PING: 1, PONG: 2, POSITION: 3, CHAT: 4, REACTION: 5, ACK: 6,
-  CORRECTION: 7, WELCOME: 8, PROFILE: 9, KEY_EXCHANGE: 10, ENCRYPTED: 11,
+  CORRECTION: 7, WELCOME: 8, PROFILE: 9, KEY_EXCHANGE: 10, ENCRYPTED: 11, SESSION: 12,
 };
 const TYPES = new Set(Object.values(T));
 

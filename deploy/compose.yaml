@@ -1,0 +1,38 @@
+name: nomi
+services:
+  nomi:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: nomi-server:pr7
+    init: true                      # correct signal handling and zombie reaping
+    restart: unless-stopped
+    environment:
+      NOMI_TAG: ${NOMI_TAG:-Nomi_Team01}
+      BUILD_ID: ${BUILD_ID:-pr7}
+      NOMI_BOTS: ${NOMI_BOTS:-3}
+      NOMI_TRUST_PROXY: ${NOMI_TRUST_PROXY:-1}
+      DGIS_ROUTING_API_KEY: ${DGIS_ROUTING_API_KEY:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    expose: ["3000"]                # reachable only inside the compose network
+    ports:
+      - "127.0.0.1:3000:3000"       # diagnostics via SSH tunnel only, not public
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on: [nomi]
+    environment:
+      NOMI_DOMAIN: ${NOMI_DOMAIN:?set NOMI_DOMAIN in deploy/.env}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  caddy_data:
+  caddy_config:

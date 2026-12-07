@@ -4,7 +4,16 @@
   "type": "module",
   "scripts": {
     "start": "node server/server.js",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "verify:live-tamper": "node scripts/verify-live-tamper.mjs",
+    "build:cloudflare": "node scripts/build-cloudflare.mjs",
+    "deploy": "npm run build:cloudflare && cf deploy"
   },
-  "dependencies": { "ws": "^8.18.0" }
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "cf": "^1.0.0-rc.6",
+    "wrangler": "^4.169.1"
+  }
 }

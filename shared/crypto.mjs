@@ -26,11 +26,45 @@ export async function seal(key, dir, counter, inner) {
   out.set(hdr); out.set(n, HEADER); out.set(ct, HEADER + 12);
   return out;
 }
-export async function open(key, raw) {
+export async function open(key, raw, expectedDirection) {
   const d = decode(raw);
   if (!d || d.type !== T.ENCRYPTED || d.payload.length < 28) return null;
+  const nonce = d.payload.subarray(0, 12);
+  const nv = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
+  const direction = nv.getUint32(0);
+  if (expectedDirection !== undefined && direction !== expectedDirection) return null;
   try {
-    const pt = await s.decrypt({ name: 'AES-GCM', iv: d.payload.slice(0, 12), additionalData: d.header }, key, d.payload.slice(12));
-    return decode(new Uint8Array(pt));
+    const pt = await s.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: d.header }, key, d.payload.slice(12));
+    const packet = decode(new Uint8Array(pt));
+    return packet && { ...packet, direction, counter: nv.getBigUint64(4) };
   } catch { return null; } // tag mismatch -> caller logs AUTH_FAIL
+}
+
+// Accept authenticated out-of-order packets while rejecting repeats and old replays.
+export class ReplayWindow {
+  constructor(width = 64) {
+    if (!Number.isInteger(width) || width < 1 || width > 1024) throw new RangeError('invalid replay window width');
+    this.width = BigInt(width);
+    this.mask = (1n << this.width) - 1n;
+    this.max = -1n;
+    this.bits = 0n;
+  }
+
+  accept(counter) {
+    const value = BigInt(counter);
+    if (value < 0n || value > 0xffffffffffffffffn) return false;
+    if (this.max < 0n) { this.max = value; this.bits = 1n; return true; }
+    if (value > this.max) {
+      const shift = value - this.max;
+      this.bits = shift >= this.width ? 1n : ((this.bits << shift) | 1n) & this.mask;
+      this.max = value;
+      return true;
+    }
+    const age = this.max - value;
+    if (age >= this.width) return false;
+    const bit = 1n << age;
+    if (this.bits & bit) return false;
+    this.bits |= bit;
+    return true;
+  }
 }

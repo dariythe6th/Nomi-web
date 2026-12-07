@@ -1,0 +1,40 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+title C4 Container (Level 2) — Nomi: варианты размещения
+
+Person(player, "Игрок", "Пользуется Nomi в браузере.")
+Container_Ext(browser, "Nomi Web Client", "Browser / JavaScript / Leaflet", "Показывает карту, отправляет команды и получает состояние сессии.")
+
+System_Ext(osm, "OpenStreetMap + routing.openstreetmap.de", "Тайлы карты и endpoints пешей/автомобильной маршрутизации.")
+System_Ext(dgis, "2ГИС Routing API", "Маршруты общественного транспорта Москвы; требует серверный API key.")
+
+System_Boundary(vmProfile, "Вариант A — VM + Docker Compose") {
+  Container(caddy, "Caddy", "Caddy 2", "Принимает HTTP/HTTPS, завершает TLS и проксирует HTTP/WebSocket в Nomi.")
+  Container(node, "Nomi Node Server", "Node.js + ws", "Серверная авторитетность, проверка перемещений, комнаты/сессии и статика public/. Слушает внутренний порт 3000; реестр сессий хранится в памяти процесса.")
+}
+
+System_Boundary(cfProfile, "Вариант B — Cloudflare Workers") {
+  Container(worker, "Nomi Worker", "Cloudflare Worker", "Раздаёт запросы по маршрутам: статика, WebSocket, stats/upload и прокси 2ГИС.")
+  Container(assets, "Static Assets", "Workers Assets binding", "Файлы веб-клиента из public/.")
+  Container(room, "NomiRoom", "Durable Object", "Обслуживает WebSocket и авторитетно управляет сессиями. Текущий реестр Map хранится в памяти объекта; SQLite API кодом не используется.")
+}
+
+Rel(player, browser, "Использует", "HTTPS")
+Rel(browser, caddy, "Загружает UI; посылает команды и WebSocket", "HTTPS / WSS :443")
+Rel(caddy, node, "Проксирует запросы", "HTTP / WebSocket; Docker DNS nomi:3000")
+Rel(browser, worker, "Те же UI и протокол на workers.dev", "HTTPS / WSS; альтернативный профиль")
+Rel(worker, assets, "Раздаёт HTML, CSS, JS и общие модули", "ASSETS binding")
+Rel(worker, room, "Передаёт WebSocket, stats и upload запросы", "NOMI_ROOM binding / fetch")
+Rel(browser, osm, "Загружает тайлы и получает пеший/автомобильный маршрут", "HTTPS")
+Rel(node, dgis, "Запрашивает общественный транспорт", "HTTPS; API key в env/secret")
+Rel(worker, dgis, "Запрашивает общественный транспорт", "HTTPS; API key в Worker secret")
+
+note bottom
+  Профили VM/Docker и Cloudflare — альтернативные варианты запуска одного приложения,
+  а не последовательная цепочка VM → Cloudflare. В Docker Caddy опубликован на 80/443;
+  Node :3000 доступен внутри Docker-сети, а хостовая диагностика привязана к 127.0.0.1.
+end note
+
+@enduml

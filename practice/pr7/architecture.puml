@@ -1,0 +1,21 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+LAYOUT_WITH_LEGEND()
+title C4 Context (Level 1) — Nomi
+
+Person(player, "Игрок", "Использует веб-приложение с браузера; в разных сессиях может быть владельцем или участником.")
+
+System(nomi, "Nomi", "Веб-приложение: карта друзей, позиции в реальном времени, чат, игровые сессии, поиск общей точки встречи и маршруты. Запускается в Docker на VM либо как Cloudflare Worker с Durable Object.")
+
+System_Ext(osm, "OpenStreetMap + routing.openstreetmap.de", "Поставляют тайлы карты и данные уличной сети для пеших и автомобильных маршрутов.")
+System_Ext(dgis, "2ГИС Routing API", "Рассчитывает маршруты общественного транспорта Москвы, включая метро.")
+
+Rel(player, nomi, "Отмечает позицию, смотрит друзей и их статусы", "HTTPS / WebSocket Secure")
+Rel(player, nomi, "Создаёт, ищет, присоединяется, покидает и завершает сессии", "WebSocket; SESSION")
+Rel(player, nomi, "Отправляет личные сообщения и реакции внутри сессии", "WebSocket; CHAT / REACTION")
+Rel(player, nomi, "Рассчитывает место встречи в клиенте и запрашивает маршрут", "HTTPS для маршрутов")
+Rel(nomi, osm, "Клиент загружает тайлы; запрашивает пешие и автомобильные маршруты", "HTTPS")
+Rel(nomi, dgis, "Сервер запрашивает маршрут метро и наземного транспорта Москвы", "HTTPS / JSON API; ключ задаётся как secret")
+
+@enduml

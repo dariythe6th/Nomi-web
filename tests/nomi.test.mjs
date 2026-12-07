@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { T, encode, decode, encPos, decPos, json } from '../shared/protocol.mjs';
-import { genKeys, derive, seal, open } from '../shared/crypto.mjs';
+import { genKeys, derive, seal, open, ReplayWindow } from '../shared/crypto.mjs';
 import { ReliableChannel, AdaptiveTimeout } from '../shared/reliability.mjs';
 import { validateMove, meetingPoint, dist } from '../shared/geo.mjs';
 
@@ -23,6 +23,22 @@ test('encryption round trip and tamper detection', async () => {
   const sealed = await seal(ka, 1, 0, encode(T.CHAT, 5, json({ text: 'hi' }), 1));
   assert.equal((await open(kb, sealed)).type, T.CHAT);
   const t = sealed.slice(); t[25] ^= 1; assert.equal(await open(kb, t), null);
+});
+test('encrypted packets require the expected direction and reject replayed counters', async () => {
+  const a = await genKeys(), b = await genKeys();
+  const ka = await derive(a.k.privateKey, b.pub), kb = await derive(b.k.privateKey, a.pub);
+  const sealed = await seal(ka, 1, 9, encode(T.PING, 1));
+  const decoded = await open(kb, sealed, 1);
+  assert.equal(decoded.counter, 9n);
+  assert.equal(await open(kb, sealed, 2), null);
+
+  const window = new ReplayWindow();
+  assert.equal(window.accept(9n), true);
+  assert.equal(window.accept(9n), false);
+  assert.equal(window.accept(8n), true); // small reordering remains valid
+  assert.equal(window.accept(8n), false);
+  assert.equal(window.accept(100n), true);
+  assert.equal(window.accept(9n), false); // too old after the window advances
 });
 test('retransmission, duplicate ACK, failure', () => {
   const c = new ReliableChannel(3);

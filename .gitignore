@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.wrangler/
+.cloudflare/
+.superpowers/
+tmp-*/
+tmp-*.log
+tmp-*.exe
+.env
+deploy/.env
