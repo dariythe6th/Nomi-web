@@ -10,3 +10,8 @@ node_modules/
 /tmp-*.log
 /tmp-*.exe
 /docs/evidence/
+
+/output/pdf/
+/output/presentation/
+/tmp/
+/tmp_update_presentation.ps1
