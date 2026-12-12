@@ -3,6 +3,9 @@ deploy/.env
 /.cloudflare/
 /.wrangler/
 /dist/
+node_modules/
+.superpowers/
+.git/
 /tmp-*/
 /tmp-*.log
 /tmp-*.exe
