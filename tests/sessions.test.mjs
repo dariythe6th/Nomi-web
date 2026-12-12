@@ -75,3 +75,13 @@ test('session owner can destroy an active lobby and return to search', () => {
   assert.equal(lobby.state, 'Idle');
   assert.equal(lobby.session, null);
 });
+
+test('disconnect clears stale membership and permits a fresh session search', () => {
+  const lobby = new Lobby({ tag: 'Nomi', build: 'pr7' });
+  const join = lobby.begin('join');
+  lobby.finish(join, { op: 'joined', session: { id: 8, owner: 3 } });
+  lobby.disconnect();
+  assert.equal(lobby.session, null);
+  assert.equal(lobby.state, 'Error');
+  assert.ok(lobby.begin('find'));
+});

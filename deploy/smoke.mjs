@@ -17,6 +17,7 @@ class Client {
         if (d.type === T.KEY_EXCHANGE) { this.key = await derive(kp.k.privateKey, d.payload); return; }
         const m = await open(this.key, b); if (!m) return;
         this.inbox.push(m);
+        if (m.type === T.WELCOME) this.roster = unjson(m.payload).roster;
         if (m.type === T.WELCOME && !this.id) { this.id = unjson(m.payload).you; res(); }
       }); });
     });
@@ -41,13 +42,23 @@ try {
   check('B finds the session', list.sessions.some((s) => s.id === ja.session.id));
   await b.ses(2, { op: 'join', sid: 99999 }); check('join of a vanished session -> not_found', (await b.reply(2)).code === 'not_found');
   await b.ses(3, { op: 'join', sid: ja.session.id }); check('B joined', (await b.reply(3)).op === 'joined');
+  await a.wait((m) => m.type === T.WELCOME && String(b.id) in unjson(m.payload).roster);
+  await b.wait((m) => m.type === T.WELCOME && String(a.id) in unjson(m.payload).roster);
+  const beforeStale = a.inbox.length;
+  await b.send(T.CHAT, json({ to: a.id, toToken: 'stale-recipient', text: 'не доставлять' }), 1);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  check('stale recipient capability is rejected', !a.inbox.slice(beforeStale).some((m) => m.type === T.CHAT && unjson(m.payload).text === 'не доставлять'));
   await a.send(T.POSITION, encPos(0, 55.75, 37.6));
   await b.wait((m) => m.type === T.POSITION && m.payload[0] === a.id); check('B sees A on the map', true);
   await b.send(T.POSITION, encPos(0, 55.751, 37.601));
   await a.wait((m) => m.type === T.POSITION && m.payload[0] === b.id); check('A sees B on the map', true);
+  await a.send(T.CLEAR_POSITION, new Uint8Array(0), 1);
+  await b.wait((m) => m.type === T.CLEAR_POSITION && m.payload[0] === a.id); check('A can remove the shared location', true);
+  await a.send(T.POSITION, encPos(0, 55.75, 37.6));
+  await b.wait((m) => m.type === T.POSITION && m.payload[0] === a.id);
   await a.send(T.POSITION, encPos(0, 60.75, 37.6));
   await a.wait((m) => m.type === T.CORRECTION); check('server rejects teleport (authority)', true);
-  await b.send(T.CHAT, json({ to: a.id, text: 'привет' }), 1);
+  await b.send(T.CHAT, json({ to: a.id, toToken: b.roster[a.id].token, text: 'привет' }), 1);
   await a.wait((m) => m.type === T.CHAT && unjson(m.payload).text === 'привет'); check('private message delivered to A', true);
   await b.ses(4, { op: 'destroy', sid: ja.session.id });
   check('non-owner cannot destroy A\'s session', (await b.reply(4)).code === 'not_owner');

@@ -3,11 +3,10 @@ import { T, encode, decode, json, unjson, encPos, decPos, u16 } from '../shared/
 import { genKeys, derive, seal, open, ReplayWindow } from '../shared/crypto.mjs';
 import { dist, validateMove } from '../shared/geo.mjs';
 import { IpRateLimiter, readBodyLimited, websocketDataBytes } from '../shared/worker-security.mjs';
-import { planTransitRoute } from '../shared/transit.mjs';
+import { allocateClientId } from '../shared/id-pool.mjs';
+import { MAX_UPLOAD_BYTES, MAX_STORED_MEDIA_BYTES, MAX_STORED_MEDIA_PER_IP_BYTES, MEDIA_TTL_MS, createMediaToken, purgeExpiredMedia, storedMediaBytes, storedMediaBytesByOwner, videoMimeType } from '../shared/media.mjs';
 
-const MAX_UPLOAD = 8_000_000;
 const uploadLimiter = { limit: 20, windowMs: 60_000 };
-const transitLimiter = new IpRateLimiter(30, 60_000);
 const COLORS = ['#e6397a', '#12a594', '#5b5bd6', '#f08c00', '#2f80ed', '#8e44ad'];
 const BIOS = ['Гуляю по центру', 'На связи после 18:00', 'Ищу кофе рядом'];
 const REPLIES = ['Привет! Давай встретимся?', 'Я рядом, посмотри на карте', 'Окей, выхожу', 'Через 10 минут буду'];
@@ -22,10 +21,10 @@ export class NomiRoom extends DurableObject {
     this.userSessions = new Map();
     this.nextSessionId = 1;
     this.media = new Map();
-    this.mediaId = 0;
     this.nextId = 1;
     this.botSeq = 0;
     this.limiter = new IpRateLimiter(uploadLimiter.limit, uploadLimiter.windowMs);
+    this.connectionLimiter = new IpRateLimiter(30, 60_000);
     this.stats = { bytesOut: 0, pktOut: 0, skipped: 0, rejected: 0, authFail: 0, dupes: 0, bad: 0, wsConnected: 0, keyExchanges: 0, wsMessages: 0 };
     this.tag = String(env.NOMI_TAG || 'Nomi_Team01');
     this.build = String(env.BUILD_ID || 'dev');
@@ -34,7 +33,7 @@ export class NomiRoom extends DurableObject {
     for (let i = 0; i < 3; i++) {
       const id = 101 + i;
       this.ents.set(id, {
-        id, name: NAMES[i], bot: true, room: lobby.id, still: i === 2, color: COLORS[i], bio: BIOS[i],
+        id, token: createMediaToken(), name: NAMES[i], bot: true, room: lobby.id, still: i === 2, color: COLORS[i], bio: BIOS[i],
         lat: 55.7558 + (Math.random() - 0.5) * 0.05,
         lon: 37.6173 + (Math.random() - 0.5) * 0.08,
       });
@@ -46,16 +45,25 @@ export class NomiRoom extends DurableObject {
     if (url.pathname === '/config' && request.method === 'GET') {
       return Response.json({ tag: this.tag, build: this.build }, { headers: { 'cache-control': 'no-store' } });
     }
-    if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') return this.connect(request);
+    if (url.pathname === '/healthz' && request.method === 'GET') {
+      return Response.json({ ok: true, sessions: this.sessionRegistry.size, clients: this.sessions.size }, { headers: { 'cache-control': 'no-store' } });
+    }
+    if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
+      const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+      if (!this.connectionLimiter.allow(ip)) return new Response('Connection rate limit exceeded', { status: 429, headers: { 'retry-after': '60' } });
+      return this.connect(request);
+    }
     if (url.pathname === '/stats' && request.method === 'GET') {
       return Response.json({ opt: true, ...this.stats }, { headers: { 'cache-control': 'no-store' } });
     }
     if (url.pathname === '/upload' && request.method === 'POST') return this.upload(request);
-    const mediaMatch = /^\/media\/(\d+)$/.exec(url.pathname);
+    const mediaMatch = /^\/media\/([a-f0-9]{48})$/.exec(url.pathname);
     if (mediaMatch && request.method === 'GET') {
-      const item = this.media.get(Number(mediaMatch[1]));
+      const item = this.media.get(mediaMatch[1]);
       return item
-        ? new Response(item.body, { headers: { 'content-type': item.type, 'cache-control': 'no-store' } })
+        ? (Date.now() - item.createdAt >= MEDIA_TTL_MS
+          ? (this.media.delete(mediaMatch[1]), new Response(null, { status: 404 }))
+          : new Response(item.body, { headers: { 'content-type': item.type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'" } }))
         : new Response(null, { status: 404 });
     }
     return new Response('Not found', { status: 404 });
@@ -64,11 +72,16 @@ export class NomiRoom extends DurableObject {
   async upload(request) {
     const ip = request.headers.get('cf-connecting-ip') || 'unknown';
     if (!this.limiter.allow(ip)) return new Response('Rate limit exceeded', { status: 429 });
-    const body = await readBodyLimited(request, MAX_UPLOAD);
+    const type = videoMimeType(request.headers.get('content-type'));
+    if (!type) return new Response('Unsupported video type', { status: 415, headers: { 'x-content-type-options': 'nosniff' } });
+    const body = await readBodyLimited(request, MAX_UPLOAD_BYTES);
     if (!body) return new Response('Upload exceeds 8 MB', { status: 413 });
-    const id = ++this.mediaId;
-    this.media.set(id, { body, type: request.headers.get('content-type') || 'video/webm' });
-    return Response.json({ url: `/media/${id}` }, { headers: { 'cache-control': 'no-store' } });
+    if (!body.byteLength) return new Response('Empty video', { status: 400 });
+    purgeExpiredMedia(this.media);
+    if (storedMediaBytes(this.media) + body.byteLength > MAX_STORED_MEDIA_BYTES || storedMediaBytesByOwner(this.media, ip) + body.byteLength > MAX_STORED_MEDIA_PER_IP_BYTES) return new Response('Temporary media storage is full', { status: 507 });
+    const id = createMediaToken();
+    this.media.set(id, { body, type, size: body.byteLength, owner: ip, createdAt: Date.now() });
+    return Response.json({ url: `/media/${id}` }, { headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
   }
 
   connect(request) {
@@ -157,7 +170,7 @@ export class NomiRoom extends DurableObject {
   roster(roomId) {
     if (roomId == null) return {};
     return Object.fromEntries([...this.ents].filter(([, entity]) => entity.room === roomId).map(([id, entity]) => [id, {
-      name: entity.name, color: entity.color, bio: entity.bio,
+      name: entity.name, color: entity.color, bio: entity.bio, token: entity.token,
     }]));
   }
 
@@ -194,6 +207,17 @@ export class NomiRoom extends DurableObject {
     this.announce(oldRoom);
     if (membership?.destroyed) console.log(JSON.stringify({ event: 'SESSION_DESTROY', sid: membership.id }));
     return membership;
+  }
+
+  clearSharedPosition(state) {
+    if (state.ent.lat === null) return;
+    state.ent.lat = null; state.ent.lon = null; state.sent.clear();
+    const payload = new Uint8Array([state.id]);
+    for (const peer of this.sessions) {
+      if (peer.id === state.id || peer.ent.room !== state.ent.room) continue;
+      peer.sent.delete(state.id);
+      this.send(peer, T.CLEAR_POSITION, payload).catch(() => {});
+    }
   }
 
   destroySession(state, sessionId, reason = 'owner_destroyed') {
@@ -245,11 +269,14 @@ export class NomiRoom extends DurableObject {
       if (state.key) return;
       const pair = await genKeys();
       state.key = await derive(pair.k.privateKey, packet.payload).catch(() => null);
-      if (!state.key || this.nextId > 99) return state.ws.close(1008, 'Session limit');
+      if (!state.key) return state.ws.close(1008, 'Key exchange failed');
+      const allocation = allocateClientId(this.ents, this.nextId);
+      if (allocation.id === null) return state.ws.close(1008, 'Session limit');
+      this.nextId = allocation.next;
       state.ws.send(encode(T.KEY_EXCHANGE, 0, pair.pub));
       this.stats.keyExchanges++;
-      state.id = this.nextId++;
-      state.ent = { id: state.id, name: `Друг${state.id}`, color: '#5b5bd6', bio: '', room: null, lat: null, lon: null };
+      state.id = allocation.id;
+        state.ent = { id: state.id, token: createMediaToken(), name: `Друг${state.id}`, color: '#5b5bd6', bio: '', room: null, lat: null, lon: null };
       this.ents.set(state.id, state.ent);
       this.sessions.add(state);
       await this.send(state, T.WELCOME, json({ you: state.id, roster: {} }));
@@ -301,6 +328,9 @@ export class NomiRoom extends DurableObject {
         this.relay(entity);
         break;
       }
+      case T.CLEAR_POSITION:
+        if (!packet.payload.length) this.clearSharedPosition(state);
+        break;
       case T.SESSION: {
         const request = unjson(packet.payload);
         if (!request || typeof request !== 'object') return;
@@ -352,7 +382,7 @@ export class NomiRoom extends DurableObject {
         const data = unjson(packet.payload);
         if (!data || typeof data !== 'object') return;
         const recipient = this.ents.get(+data.to);
-        if (!recipient || recipient.id === state.id || state.ent.room == null || recipient.room !== state.ent.room) return;
+        if (!recipient || recipient.token !== data.toToken || recipient.id === state.id || state.ent.room == null || recipient.room !== state.ent.room) return;
         if (recipient.bot) {
           if (packet.type === T.CHAT) {
             const reply = { mid: `${recipient.id}:${++this.botSeq}`, from: recipient.id, to: state.id, text: REPLIES[this.botSeq % REPLIES.length] };
@@ -375,17 +405,11 @@ export class NomiRoom extends DurableObject {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/routing/transit') {
-      if (request.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } });
-      const ip = request.headers.get('cf-connecting-ip') || 'unknown';
-      if (!transitLimiter.allow(ip)) return Response.json({ error: 'rate_limited' }, { status: 429, headers: { 'cache-control': 'no-store' } });
-      const { status, body } = await planTransitRoute(request.url, env.DGIS_ROUTING_API_KEY);
-      return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
-    }
     if (url.pathname === '/config' && request.method === 'GET') {
       return Response.json({ tag: String(env.NOMI_TAG || 'Nomi_Team01'), build: String(env.BUILD_ID || 'dev'), sessions: true }, { headers: { 'cache-control': 'no-store' } });
     }
     if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket'
+      || url.pathname === '/healthz'
       || url.pathname === '/stats'
       || url.pathname === '/upload'
       || url.pathname.startsWith('/media/')) {

@@ -17,6 +17,11 @@ test('invalid datagrams are rejected', () => {
   const bad = ok.slice(); bad[5] = 9; assert.equal(decode(bad), null); // version
   const t = ok.slice(); t[0] = 99; assert.equal(decode(t), null);      // type
 });
+test('clear-location packets are valid protocol messages', () => {
+  const d = decode(encode(T.CLEAR_POSITION, 8));
+  assert.equal(d.type, T.CLEAR_POSITION);
+  assert.equal(d.payload.length, 0);
+});
 test('encryption round trip and tamper detection', async () => {
   const a = await genKeys(), b = await genKeys();
   const ka = await derive(a.k.privateKey, b.pub), kb = await derive(b.k.privateKey, a.pub);

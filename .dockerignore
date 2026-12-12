@@ -6,3 +6,9 @@ docs
 practice
 tests
 *.md
+/.cloudflare/
+/.wrangler/
+/dist/
+/tmp-*/
+/tmp-*.log
+/tmp-*.exe

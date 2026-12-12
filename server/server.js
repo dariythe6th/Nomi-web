@@ -6,56 +6,56 @@ import { T, encode, decode, json, unjson, encPos, decPos, u16 } from '../shared/
 import { genKeys, derive, seal, open, ReplayWindow } from '../shared/crypto.mjs';
 import { dist, validateMove } from '../shared/geo.mjs';
 import { SessionRegistry } from './sessions.mjs';
-import { planTransitRoute } from '../shared/transit.mjs';
 import { IpRateLimiter } from '../shared/worker-security.mjs';
+import { allocateClientId } from '../shared/id-pool.mjs';
+import { MAX_UPLOAD_BYTES, MAX_STORED_MEDIA_BYTES, MAX_STORED_MEDIA_PER_IP_BYTES, MEDIA_TTL_MS, createMediaToken, purgeExpiredMedia, storedMediaBytes, storedMediaBytesByOwner, videoMimeType } from '../shared/media.mjs';
 
 const OPT = process.env.NOMI_OPT !== '0';          // 0 = baseline (no optimisations), for PR5
 const BOTS = +process.env.NOMI_BOTS || 3;           // demo friends
 const RADIUS = 5000, MIN_MOVE = 3;                  // relevance radius (m), dormancy threshold (m)
-const transitLimiter = new IpRateLimiter(30, 60_000);
+const uploadLimiter = new IpRateLimiter(20, 60_000);
+const connectionLimiter = new IpRateLimiter(30, 60_000);
+const clientIp = (req) => {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').map((value) => value.trim()).filter(Boolean);
+  return process.env.NOMI_TRUST_PROXY === '1' && forwarded.length ? forwarded.at(-1) : req.socket.remoteAddress || 'unknown';
+};
 const TAG = process.env.NOMI_TAG || 'Nomi_Team01', BUILD = process.env.BUILD_ID || 'dev';
 const root = path.resolve(import.meta.dirname, '..');
 const allowed = [path.join(root, 'public'), path.join(root, 'shared')];
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css' };
 const stats = { bytesOut: 0, pktOut: 0, skipped: 0, rejected: 0, authFail: 0, dupes: 0, bad: 0 };
-const media = new Map(); let mediaId = 0;
+const media = new Map();
 
 const server = http.createServer((req, res) => {
   let requestUrl;
   try { requestUrl = new URL(req.url, 'http://nomi.local'); }
   catch { res.writeHead(400).end(); return; }
-  if (requestUrl.pathname === '/routing/transit') {
-    if (req.method !== 'GET') return void res.writeHead(405, { allow: 'GET' }).end();
-    const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',').map((value) => value.trim()).filter(Boolean);
-    const ip = process.env.NOMI_TRUST_PROXY === '1' && forwardedFor.length
-      ? forwardedFor.at(-1) : req.socket.remoteAddress || 'unknown';
-    if (!transitLimiter.allow(String(ip))) {
-      res.writeHead(429, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ error: 'rate_limited' })); return;
-    }
-    void planTransitRoute(req.url, process.env.DGIS_ROUTING_API_KEY).then(({ status, body }) => {
-      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(JSON.stringify(body));
-    }).catch(() => {
-      res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(JSON.stringify({ error: 'transit_unavailable' }));
-    });
-    return;
-  }
-  if (req.method === 'POST' && req.url === '/upload') {
-    const ch = []; let n = 0;
-    req.on('data', (c) => { n += c.length; if (n > 8e6) req.destroy(); else ch.push(c); });
+  if (req.method === 'POST' && requestUrl.pathname === '/upload') {
+    const ip = clientIp(req);
+    if (!uploadLimiter.allow(String(ip))) { res.writeHead(429).end('Rate limit exceeded'); req.resume(); return; }
+    const type = videoMimeType(req.headers['content-type']);
+    if (!type) { res.writeHead(415, { 'x-content-type-options': 'nosniff' }).end('Unsupported video type'); req.resume(); return; }
+    if (Number(req.headers['content-length']) > MAX_UPLOAD_BYTES) { res.writeHead(413).end('Upload exceeds 8 MB'); req.resume(); return; }
+    const ch = []; let n = 0, tooLarge = false;
+    req.on('data', (c) => { n += c.length; if (n > MAX_UPLOAD_BYTES) tooLarge = true; else if (!tooLarge) ch.push(c); });
     req.on('end', () => {
-      const id = ++mediaId;
-      media.set(id, { buf: Buffer.concat(ch), type: req.headers['content-type'] || 'video/webm' });
+      if (tooLarge) { res.writeHead(413).end('Upload exceeds 8 MB'); return; }
+      if (!n) { res.writeHead(400).end('Empty video'); return; }
+      purgeExpiredMedia(media);
+      if (storedMediaBytes(media) + n > MAX_STORED_MEDIA_BYTES || storedMediaBytesByOwner(media, String(ip)) + n > MAX_STORED_MEDIA_PER_IP_BYTES) { res.writeHead(507).end('Temporary media storage is full'); return; }
+      const id = createMediaToken();
+      media.set(id, { buf: Buffer.concat(ch), type, size: n, owner: String(ip), createdAt: Date.now() });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
       res.end(JSON.stringify({ url: '/media/' + id }));
     });
     return;
   }
-  if (req.url.startsWith('/media/')) {
-    const m = media.get(+req.url.slice(7));
+  const mediaMatch = /^\/media\/([a-f0-9]{48})$/.exec(requestUrl.pathname);
+  if (req.method === 'GET' && mediaMatch) {
+    const m = media.get(mediaMatch[1]);
     if (!m) return void res.writeHead(404).end();
-    res.writeHead(200, { 'content-type': m.type }); return void res.end(m.buf);
+    if (Date.now() - m.createdAt >= MEDIA_TTL_MS) { media.delete(mediaMatch[1]); return void res.writeHead(404).end(); }
+    res.writeHead(200, { 'content-type': m.type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'" }); return void res.end(m.buf);
   }
   if (req.url === '/stats') { res.setHeader('content-type', 'application/json'); return void res.end(JSON.stringify({ opt: OPT, ...stats })); }
   if (req.url === '/healthz') { res.setHeader('content-type', 'application/json'); return void res.end(JSON.stringify({ ok: true, sessions: reg.map.size })); }
@@ -79,10 +79,10 @@ let botSeq = 0;
 const names = ['Аня', 'Ден', 'Маша', 'Илья', 'Катя'];
 for (let i = 0; i < BOTS; i++) {
   const id = 101 + i;
-  ents.set(id, { id, name: names[i % 5] + (i >= 5 ? i : ''), bot: true, room: lobby.id, still: i % 3 === 2, color: COLORS[i % 6], bio: BIOS[i % 3],
+  ents.set(id, { id, token: createMediaToken(), name: names[i % 5] + (i >= 5 ? i : ''), bot: true, room: lobby.id, still: i % 3 === 2, color: COLORS[i % 6], bio: BIOS[i % 3],
     lat: 55.7558 + (Math.random() - 0.5) * 0.05, lon: 37.6173 + (Math.random() - 0.5) * 0.08 });
 }
-const rosterFor = (room) => Object.fromEntries([...ents].filter(([, e]) => e.room === room).map(([id, e]) => [id, { name: e.name, color: e.color, bio: e.bio }]));
+const rosterFor = (room) => Object.fromEntries([...ents].filter(([, e]) => e.room === room).map(([id, e]) => [id, { name: e.name, color: e.color, bio: e.bio, token: e.token }]));
 
 async function send(s, type, payload = new Uint8Array(0), ack = 0, seqOverride) {
   const seq = seqOverride ?? (s.seq = (s.seq + 1) & 0xffff);
@@ -126,6 +126,16 @@ function leaveRoom(s) {
   send(s, T.WELCOME, json({ you: s.id, roster: {} })); announce(old);
 }
 
+function clearSharedPosition(s) {
+  if (s.ent.lat === null) return;
+  s.ent.lat = null; s.ent.lon = null; s.sent.clear();
+  const payload = new Uint8Array([s.id]);
+  for (const peer of sessions) {
+    if (peer.id === s.id || peer.ent.room !== s.ent.room) continue;
+    peer.sent.delete(s.id); send(peer, T.CLEAR_POSITION, payload);
+  }
+}
+
 function handle(s, m, ip) {
   if (m.requiresAck) {
     send(s, T.ACK, u16(m.seq));
@@ -149,6 +159,9 @@ function handle(s, m, ip) {
       }
       e.lat = p.lat; e.lon = p.lon; s.posT = now; relay(e); break;
     }
+    case T.CLEAR_POSITION:
+      if (!m.payload.length) clearSharedPosition(s);
+      break;
     case T.SESSION: {
       const o = unjson(m.payload); if (!o || typeof o !== 'object') return;
       const reply = (x) => send(s, T.SESSION, json({ rid: o.rid, ...x }));
@@ -192,7 +205,7 @@ function handle(s, m, ip) {
     case T.CHAT: case T.REACTION: {              // private 1:1 routing
       const o = unjson(m.payload); if (!o || typeof o !== 'object') return;
       const to = +o.to, peer = ents.get(to);
-      if (!peer || to === s.id || s.ent.room == null || peer.room !== s.ent.room) return;
+      if (!peer || peer.token !== o.toToken || to === s.id || s.ent.room == null || peer.room !== s.ent.room) return;
       if (peer.bot) {
         if (m.type === T.CHAT) setTimeout(() => send(s, T.CHAT, json({ mid: `${to}:${++botSeq}`, from: to, to: s.id, text: REPLIES[botSeq % REPLIES.length] })), 1200);
         return;
@@ -205,9 +218,16 @@ function handle(s, m, ip) {
   }
 }
 
-const wss = new WebSocketServer({ server, maxPayload: 16384 });
+const wss = new WebSocketServer({
+  server, maxPayload: 16384,
+  verifyClient(info, done) {
+    const ip = clientIp(info.req);
+    if (!connectionLimiter.allow(String(ip))) return done(false, 429, 'Connection rate limit exceeded', { 'retry-after': '60' });
+    done(true);
+  },
+});
 wss.on('connection', (ws, req) => {
-  const ip = req.headers['cf-connecting-ip'] || req.socket.remoteAddress;
+  const ip = clientIp(req);
   const s = { ws, key: null, seq: 0, ctr: 0, recv: new ReplayWindow(), id: 0, posT: 0, sent: new Map(), seen: new Set(), ent: null };
   ws.on('message', async (raw) => {
     const buf = new Uint8Array(raw), d = decode(buf);
@@ -216,9 +236,12 @@ wss.on('connection', (ws, req) => {
       if (s.key) return;
       const kp = await genKeys();
       s.key = await derive(kp.k.privateKey, d.payload).catch(() => null);
-      if (!s.key || nextId > 99) return ws.close();
+      if (!s.key) return ws.close();
+      const allocation = allocateClientId(ents, nextId);
+      if (allocation.id === null) return ws.close();
+      nextId = allocation.next;
       ws.send(encode(T.KEY_EXCHANGE, 0, kp.pub));
-      s.id = nextId++; s.ent = { id: s.id, name: 'Друг' + s.id, color: '#5b5bd6', bio: '', room: null, lat: null, lon: null };
+      s.id = allocation.id; s.ent = { id: s.id, token: createMediaToken(), name: 'Друг' + s.id, color: '#5b5bd6', bio: '', room: null, lat: null, lon: null };
       ents.set(s.id, s.ent); sessions.add(s); send(s, T.WELCOME, json({ you: s.id, roster: {} }));
       return;
     }

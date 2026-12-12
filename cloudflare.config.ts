@@ -19,7 +19,6 @@ export default defineConfig({
       enabled: true,
       redactQueryString: true,
       logs: { enabled: true, invocationLogs: false },
-      // Fetch spans include full URLs; the 2GIS API key is required in its query string.
       traces: { enabled: false },
     }
   }

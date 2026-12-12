@@ -29,4 +29,5 @@ export class Lobby {
     this.rid++; this.session = null; this.error = 'destroyed'; this.state = 'Error'; return true;
   }
   fail(code) { this.rid++; this.error = code; this.state = 'Error'; }
+  disconnect() { this.rid++; this.error = 'connection_lost'; this.results = []; this.session = null; this.state = 'Error'; }
 }

@@ -12,7 +12,6 @@ services:
       BUILD_ID: ${BUILD_ID:-pr7}
       NOMI_BOTS: ${NOMI_BOTS:-3}
       NOMI_TRUST_PROXY: ${NOMI_TRUST_PROXY:-1}
-      DGIS_ROUTING_API_KEY: ${DGIS_ROUTING_API_KEY:-}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
